@@ -1,0 +1,1498 @@
+﻿<!DOCTYPE html>
+<!--
+網頁說明：index_pad_v3.html 開發大綱
+
+一、頁面結構與資料流
+- 本檔為可直接以瀏覽器開啟的獨立版本；HTML、CSS、JavaScript 都在同一檔，不依賴外部套件。
+- 頁首切換 Model 1A/1B；.main-grid 左側是參數與建置選項，右側是 APDL 預覽及下載／複製操作。
+- state 是前端狀態來源。參數、模式、建置選項變更後呼叫 updateAll()，同步檔名、腳本預覽、行號、按鈕狀態與 SVG 示意圖。
+- 主要入口：syncParam() 驗證參數；renderSVG() 畫示意圖；generateAPDL() 組合腳本；highlightApdl() 只負責預覽上色。
+
+二、APDL 腳本組成
+- 1A 在 generateAPDL() 內分成幾何／面積、材料／元素屬性、網格、分析四段，依 AREA_ONLY、AREA_WITH_MESH、WITH_ANNEALING_ANAL 組合。
+- 1B 使用獨立模板：AREA 與 MESH 固定輸出，withAnnealing1B 決定是否附加 analysisStage1B。1B 分析目前預設開啟。
+- 建置旗標只供 JavaScript 組合輸出，不可把網頁模式判斷加入 APDL。1A/1B 分析暫不合併，因為 1A 以面積清單施加溫度，1B 使用 BFA,ALL。
+
+三、模型指令順序限制
+- 1B 順序：底側幾何／面積 → 材料與底側網格 → ARSYM 鏡射上側並合併接合節點 →（若啟用）分析。不可將鏡射移到網格前。
+- 拋物面重建順序：刪除舊 Area/L3 → 移動 KP4、建立 KP11 → BSPLIN 重建曲線 → NUMSTR, LINE, 14、LSTR, 5, 2 建 L14 → 用 L1、L3、L14、L4 重建 Area 1。
+- NUMSTR, LINE, 14 必須在 BSPLIN 後；曾因先重編線號、後續仍引用舊 L3 而發生 Undefined Line 3。
+
+四、預覽與輸出
+- 檔名由 getOutputNames() 統一產生：1A/1B 是模型，AREA/MESH/ANALYSIS 是建置階段；只附上偏離預設值的參數。若修改 state 預設值，也要同步更新 getOutputNames() 的預設基準。
+- APDL /FILNAME 的 Jobname 最長 32 字元；名稱超長時使用前綴加短雜湊，.inp 檔名仍保留完整的非預設參數。
+- 行號與語法上色只屬視覺層；原始 APDL 保存在 #apdlOutput，下載與複製都讀取原始文字，不可複製高亮 HTML 或行號。
+- 修改預覽時保持行號與程式碼捲動同步；語法上色不是 APDL 正確性驗證。
+
+五、接手修改建議
+- 前端改動先確認 1A/1B 切換、參數驗證、建置選項及原始文字複製／下載。
+- APDL 幾何、線號、面積或求解順序改動後，檢查兩種模型與平頂／拋物面輸出；只有實際執行 MAPDL 才能確認求解結果。
+
+六、後續合併建議
+- 先固定各模式的輸出基準，整理共同參數／材料模組。
+- 再將 1B 的 ARSYM、接合節點合併與專屬分析段整理為獨立模組；保留其位於底側網格之後的順序。
+- 每次抽出共同模組，都要確認 1A／1B 生成的 APDL 命令、Area／Line 編號及分析步驟順序未意外改變；不可只依照外觀相似就合併。
+-->
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cu-SiO2 混合鍵結 APDL 參數控制器 (1A / 1B)</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --panel: #ffffff;
+      --border: #dce1e8;
+      --text: #1e293b;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .mode-switch {
+      display: flex;
+      gap: 8px;
+      background: #e2e8f0;
+      padding: 4px;
+      border-radius: 8px;
+    }
+    .mode-btn {
+      border: none;
+      padding: 8px 18px;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      background: transparent;
+      color: var(--muted);
+      transition: all 0.15s;
+    }
+    .mode-btn.active {
+      background: var(--panel);
+      color: var(--primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+    }
+    .main-grid {
+      display: grid;
+      grid-template-columns: 640px minmax(0, 1fr);
+      gap: 16px;
+      padding: 16px;
+      flex: 1;
+      overflow: hidden;
+    }
+    .output-stack {
+      min-height: 0;
+      display: grid;
+      grid-template-rows: minmax(280px, 38vh) minmax(0, 1fr);
+      gap: 16px;
+      overflow: hidden;
+    }
+    .diagram-card { min-height: 0; }
+    .svg-container { min-height: 0; }
+    #crossSectionSvg { min-height: 0; }
+    @media (max-width: 1200px) {
+      body { height: auto; min-height: 100vh; }
+      .main-grid { grid-template-columns: 1fr; overflow: visible; }
+      .output-stack { grid-template-rows: minmax(340px, 50vh) minmax(500px, 70vh); overflow: visible; }
+      .card { overflow-y: visible; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+    }
+    .section-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    .section-title-row h2 { margin: 0; }
+    .default-button { padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: #334155; font-size: 11px; font-weight: 700; cursor: pointer; }
+    .default-button:hover { background: #f1f5f9; border-color: #94a3b8; }
+    .default-row { grid-column: 1 / -1; display: flex; justify-content: flex-end; margin: -2px 0 8px; }
+    .card h2 {
+      margin: 0 0 14px 0;
+      font-size: 15px;
+      color: #334155;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    .parameter-card {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: 16px;
+      align-content: stretch;
+    }
+    .parameter-card > h2,
+    .parameter-card > .fixed-specs { grid-column: 1 / -1; }
+    .parameter-card .param-group,
+    .parameter-card .parabolic-toggle { min-width: 0; margin-bottom: 12px; }
+    @media (max-width: 600px) {
+      .parameter-card { grid-template-columns: 1fr; }
+    }
+    .build-stage-panel { grid-column: 1 / -1; margin-bottom: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #f8fafc; }
+    .build-stage-title { margin-bottom: 8px; font-size: 13px; font-weight: 700; color: #334155; }
+    .build-stage-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .build-stage-option { display: flex; align-items: flex-start; gap: 6px; min-width: 0; padding: 7px; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; cursor: pointer; }
+    .build-stage-option input { flex: 0 0 auto; margin: 2px 0 0; }
+    .build-stage-option span { min-width: 0; }
+    .build-stage-option strong { display: block; font: 700 11px Consolas, monospace; overflow-wrap: anywhere; }
+    .build-stage-option small { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; line-height: 1.35; }
+    .build-stage-option:has(input:disabled) { opacity: .62; cursor: not-allowed; }
+    .build-stage-status { margin-top: 7px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    @media (max-width: 600px) { .build-stage-options { grid-template-columns: 1fr; } }
+
+    .param-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .param-header span.var-name {
+      font-family: Consolas, monospace;
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+    .param-controls {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .param-controls input[type="text"] {
+      width: 78px;
+      padding: 5px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+      text-align: right;
+      font-family: Consolas, monospace;
+    }
+    .fixed-specs {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      color: #475569;
+      font-size: 11px;
+      line-height: 1.45;
+    }
+    .element-model-field { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #334155; }
+    .element-model-field strong { color: #1e293b; }
+    .fixed-specs-title, .material-specs-title { font-size: 12px; color: #334155; }
+    .geometry-specs {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 5px 10px;
+      margin-top: 7px;
+    }
+    .geometry-specs div { display: flex; justify-content: space-between; gap: 4px; }
+    .geometry-specs strong { color: #1e293b; white-space: nowrap; }
+    .material-specs {
+      margin-top: 10px;
+      padding-top: 9px;
+      border-top: 1px solid var(--border);
+      font-size: 10px;
+      line-height: 1.4;
+    }
+    .material-table {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+      margin-top: 5px;
+      font-size: 10px;
+    }
+    .material-table th, .material-table td {
+      padding: 4px 2px;
+      border-bottom: 1px solid #e2e8f0;
+      text-align: center;
+      white-space: nowrap;
+    }
+    .material-table th:first-child, .material-table td:first-child { text-align: left; width: 72px; }
+    .material-table thead { color: #64748b; }
+    .material-note {
+      margin-top: 6px;
+      padding: 5px 6px;
+      background: #f8fafc;
+      border-radius: 5px;
+      color: #475569;
+    }
+    .parabolic-toggle {      margin: -6px 0 14px;      padding: 9px 10px;      background: #f8fafc;      border: 1px solid var(--border);      border-radius: 6px;      font-size: 12px;    }    .parabolic-toggle label {      display: flex;      align-items: center;      gap: 8px;      cursor: pointer;      font-weight: 700;    }    .parabolic-toggle input { accent-color: var(--primary); }    .unit-note {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+    .svg-container {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #ffffff;
+      border: 1px dashed #cbd5e1;
+      border-radius: 8px;
+      padding: 12px;
+      position: relative;
+    }
+    .legend {
+      display: flex;
+      gap: 18px;
+      margin-top: 10px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .swatch {
+      width: 14px;
+      height: 14px;
+      border-radius: 3px;
+      border: 1px solid #475569;
+    }
+    .code-actions {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .btn {
+      flex: 1;
+      padding: 9px 12px;
+      border: none;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-secondary {
+      background: #e2e8f0;
+      color: #1e293b;
+    }
+    .btn-secondary:hover { background: #cbd5e1; }
+    .filename-badge {
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 6px;
+      margin-bottom: 10px;
+      color: #334155;
+    }
+    .code-view {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      overflow: hidden;
+      background: var(--code-bg);
+      border-radius: 6px;
+    }
+    .line-numbers {
+      flex: 0 0 46px;
+      box-sizing: border-box;
+      margin: 0;
+      padding: 12px 8px 12px 0;
+      overflow: hidden;
+      border-right: 1px solid #334155;
+      background: #0b1220;
+      color: #cbd5e1;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      text-align: right;
+      user-select: none;
+      white-space: pre;
+    }
+    .apdl-preview {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      width: 0;
+      height: 100%;
+      box-sizing: border-box;
+      margin: 0;
+      padding: 12px;
+      overflow: auto;
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    .apdl-preview code { font: inherit; }
+    .apdl-command { color: #4ade80; }
+    .apdl-variable { color: #67e8f9; }
+    .apdl-argument { color: #e2e8f0; }
+    .apdl-number { color: #fbbf24; }
+    .apdl-string { color: #f0abfc; }
+    .apdl-operator { color: #cbd5e1; }
+    .apdl-comment { color: #94a3b8; }
+    .apdl-section { color: #fb7185; }
+    textarea#apdlOutput {
+      position: fixed;
+      left: -10000px;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Cu-SiO₂ Hybrid Bonding 參數控制器 & 截面模型示意圖</h1>
+  <div class="mode-switch">
+    <button class="mode-btn active" id="btn1A" onclick="setMode('1A')">Model 1A (單面凹陷)</button>
+    <button class="mode-btn" id="btn1B" onclick="setMode('1B')">Model 1B (雙面對稱貼合)</button>
+  </div>
+</header>
+<div class="main-grid">
+  <!-- 左側：參數控制面板 -->
+  <div class="card parameter-card">
+    <h2>模擬參數設定</h2>
+    <div class="build-stage-panel">
+      <div class="build-stage-title">輸出建置內容</div>
+      <div class="build-stage-options">
+        <label class="build-stage-option"><input type="checkbox" id="areaOnlyCheck" onchange="setBuildStage('areaOnly', this.checked)" /><span><strong>AREA_ONLY</strong><small>建立幾何、元素與面積屬性；不網格</small></span></label>
+        <label class="build-stage-option"><input type="checkbox" id="areaWithMeshCheck" onchange="setBuildStage('areaWithMesh', this.checked)" /><span><strong>AREA_WITH_MESH</strong><small>建立幾何面積並加入網格</small></span></label>
+        <label class="build-stage-option"><input type="checkbox" id="withAnnealingCheck" onchange="setBuildStage('withAnnealing', this.checked)" /><span><strong>WITH_ANNEALING_ANAL</strong><small>需先選 AREA_WITH_MESH，再加入退火分析</small></span></label>
+      </div>
+      <div class="build-stage-status" id="buildStageStatus"></div>
+    </div>
+    <div class="param-group">
+      <div class="param-header"><span>Cu 半徑 <i>R<sub>Cu</sub></i>（μm）</span><span class="var-name">R_CU</span></div>
+      <div class="param-controls"><input type="text" inputmode="decimal" id="rCuNum" value="2.0" oninput="syncParam('rCu', this.value)" onblur="finalizeParam('rCu')" /></div>
+      <div class="unit-note">單位：μm（腳本自動轉為 m）</div>
+    </div>
+    <div class="param-group">
+      <div class="param-header"><span>外半徑 <i>R<sub>tot</sub></i>（μm）</span><span class="var-name">R_TOT</span></div>
+      <div class="param-controls"><input type="text" inputmode="decimal" id="rTotNum" value="5.642" oninput="syncParam('rTot', this.value)" onblur="finalizeParam('rTot')" /></div>
+      <div class="unit-note">單位：μm（外半徑需大於 R_CU）</div>
+    </div>
+    <div class="param-group">
+      <div class="param-header">
+        <span>Cu 與 SiO₂ 厚度 <i>h</i>（μm）</span>
+        <span class="var-name">H_CU</span>
+      </div>
+      <div class="param-controls">
+        <input type="text" inputmode="decimal" id="hCuNum" value="2.0" oninput="syncParam('hCu', this.value)" onblur="finalizeParam('hCu')" />
+      </div>
+      <div class="unit-note">單位：μm（同一個 H_CU 同時控制 Cu 與 SiO₂ 厚度）</div>
+    </div>
+    <div class="param-group">
+      <div class="param-header"><span>Si 截取厚度 <i>H<sub>Si</sub></i>（μm）</span><span class="var-name">H_SI</span></div>
+      <div class="param-controls"><input type="text" inputmode="decimal" id="hSiNum" value="10.0" oninput="syncParam('hSi', this.value)" onblur="finalizeParam('hSi')" /></div>
+      <div class="unit-note">單位：μm（腳本自動轉為 m）</div>
+    </div>
+    <div class="param-group">
+      <div class="param-header">
+        <span>單面凹陷深度 <i>d</i>（nm）</span>
+        <span class="var-name">DISH</span>
+      </div>
+      <div class="param-controls">
+        <input type="text" inputmode="decimal" id="dishNum" value="9.0" oninput="syncParam('dish', this.value)" onblur="finalizeParam('dish')" />
+      </div>
+      <div class="unit-note">單位：nm（1B 雙面總間隙 = 2d = <span id="totalGapNote">18.0</span> nm）</div>
+    </div>
+    <div class="parabolic-toggle">      <label for="paraCheck">        <input type="checkbox" id="paraCheck" onchange="togglePara(this.checked)" />        啟用拋物面凹陷輪廓（Parabolic Dishing）
+        </label>      <div class="unit-note">中心相對基準下凹 2d = <span id="centerDishNote">18.0</span> nm</div>    </div>    <div class="param-group">
+      <div class="param-header">
+        <span>升溫最高溫度（°C）</span>
+        <span class="var-name">T_MAX</span>
+      </div>
+      <div class="param-controls">
+        <input type="text" inputmode="decimal" id="tMaxNum" value="400" oninput="syncParam('tMax', this.value)" onblur="finalizeParam('tMax')" />
+      </div>
+      <div class="unit-note">單位：°C（溫升 ΔT = <span id="dtHighNote">378</span> °C）</div>
+    </div>
+    <div class="param-group">
+      <div class="param-header">
+        <span>退火最低溫度（°C）</span>
+        <span class="var-name">T_ANNEAL</span>
+      </div>
+      <div class="param-controls">
+        <input type="text" inputmode="decimal" id="tAnnNum" value="22" oninput="syncParam('tAnn', this.value)" onblur="finalizeParam('tAnn')" />
+      </div>
+      <div class="unit-note">單位：°C（室溫基準為 22 °C）</div>
+    </div>
+    <div class="default-row"><button class="default-button" type="button" onclick="resetDefaults()">Default</button></div>
+    <div class="fixed-specs">
+      <div class="element-model-field"><span>使用元素模型</span><strong>PLANE183</strong></div>
+      <div class="material-specs">
+        <strong class="material-specs-title">材料參數</strong>
+        <table class="material-table">
+          <thead><tr><th>材料</th><th>E<br/>(GPa)</th><th>ν</th><th>α<br/>(10⁻⁶/K)</th></tr></thead>
+          <tbody>
+            <tr><td>Cu（MAT 1）</td><td>120</td><td>0.34</td><td>17</td></tr>
+            <tr><td>SiO₂（MAT 2）</td><td>72</td><td>0.17</td><td>0.52</td></tr>
+            <tr><td>Si（MAT 3）</td><td>150</td><td>0.22</td><td>2.7</td></tr>
+          </tbody>
+        </table>
+        <div class="material-note"><strong>Cu BISO</strong> · 初始降伏 σᵧ = 220 MPa · 切線模數 Eₜ = 1.2 GPa<br/>SiO₂、Si 等未設定塑性參數</div>
+      </div>
+    </div>
+  </div>
+  <div class="output-stack">
+  <!-- 2D 平面長方形截面示意圖 -->
+  <div class="card diagram-card">
+    <div class="svg-container">
+      <svg id="crossSectionSvg" width="100%" height="100%" viewBox="0 0 560 460" preserveAspectRatio="xMidYMid meet"></svg>
+      <div class="legend">
+        <div class="legend-item"><span class="swatch" style="background:#5b84b1;"></span>Si 基板</div>
+        <div class="legend-item"><span class="swatch" style="background:#a8d5e5;"></span>SiO₂</div>
+        <div class="legend-item"><span class="swatch" style="background:#e68a3e;"></span>Cu 銅墊</div>
+      </div>
+    </div>
+  </div>
+  <!-- 右側：即時產出 APDL .inp 腳本 -->
+  <div class="card">
+    <h2>即時產出 APDL 腳本 (.inp)</h2>
+    <div class="filename-badge">輸出檔名：<strong id="fileNameDisplay">1A_AREA.inp</strong></div>
+    <div class="code-actions">
+      <button class="btn btn-primary" id="downloadBtn" onclick="downloadInp()">下載 .inp 檔案</button>
+      <button class="btn btn-secondary" id="copyBtn" onclick="copyCode()">複製指令</button>
+    </div>
+    <div class="code-view">
+      <pre id="codeLineNumbers" class="line-numbers" aria-hidden="true">1</pre>
+      <pre id="apdlPreview" class="apdl-preview" aria-label="APDL syntax highlighted preview"><code id="apdlHighlighted"></code></pre>
+    </div>
+    <textarea id="apdlOutput" readonly aria-hidden="true" tabindex="-1"></textarea>
+  </div>
+  </div>
+</div>
+<script>
+  const state = {
+    mode: '1A',
+    rCu: 2.0,
+    rTot: 5.642,
+    hCu: 2.0,
+    hSi: 10.0,
+    dish: 9.0,
+    isPara: false,
+    tMax: 400,
+    tAnn: 22,
+    areaOnly: false,
+    areaWithMesh: true,
+    withAnnealing: true,
+    withAnnealing1B: true
+  };
+  let isDownloading = false;
+  function setMode(mode) {
+    state.mode = mode;
+    document.getElementById('btn1A').classList.toggle('active', mode === '1A');
+    document.getElementById('btn1B').classList.toggle('active', mode === '1B');
+    updateStageControls();
+    updateAll();
+  }
+  function togglePara(checked) {
+    const message = getParamValidationMessage('isPara', checked);
+    const checkbox = document.getElementById('paraCheck');
+    if (message) {
+      checkbox.checked = state.isPara;
+      checkbox.setCustomValidity(message);
+      checkbox.reportValidity();
+      return;
+    }
+    checkbox.setCustomValidity('');
+    state.isPara = checked;
+    updateAll();
+  }
+  function resetDefaults() {
+    Object.assign(state, {
+      rCu: 2.0, rTot: 5.642, hCu: 2.0, hSi: 10.0, dish: 9.0,
+      isPara: false, tMax: 400, tAnn: 22,
+      areaOnly: false, areaWithMesh: true, withAnnealing: true,
+      withAnnealing1B: true
+    });
+    const values = { rCu: '2.0', rTot: '5.642', hCu: '2.0', hSi: '10.0', dish: '9.0', tMax: '400', tAnn: '22' };
+    Object.entries(values).forEach(([key, value]) => {
+      const input = document.getElementById(key + 'Num');
+      input.value = value;
+      input.dataset.paramInvalid = 'false';
+      input.setCustomValidity('');
+    });
+    document.getElementById('paraCheck').checked = false;
+    updateStageControls();
+    updateAll();
+  }
+  function setBuildStage(key, checked) {
+    if (state.mode === '1B') {
+      if (key === 'withAnnealing') {
+        state.withAnnealing1B = checked;
+        updateStageControls();
+        updateAll();
+      }
+      return;
+    }
+    state[key] = checked;
+    if (key === 'areaOnly' && checked) {
+      state.areaWithMesh = false;
+      state.withAnnealing = false;
+    } else if (key === 'areaWithMesh') {
+      if (checked) {
+        state.areaOnly = false;
+      } else {
+        // Analysis requires the mesh stage, so turn it off when mesh is removed.
+        state.withAnnealing = false;
+      }
+    } else if (key === 'withAnnealing') {
+      if (checked && !state.areaWithMesh) {
+        state.withAnnealing = false;
+      } else if (checked) {
+        state.areaOnly = false;
+      }
+    }
+    updateStageControls();
+    updateAll();
+  }
+  function updateStageControls() {
+    const locked = state.mode === '1B';
+    const controls = {
+      areaOnly: document.getElementById('areaOnlyCheck'),
+      areaWithMesh: document.getElementById('areaWithMeshCheck'),
+      withAnnealing: document.getElementById('withAnnealingCheck')
+    };
+    controls.areaOnly.checked = locked ? false : state.areaOnly;
+    controls.areaWithMesh.checked = locked ? true : state.areaWithMesh;
+    controls.withAnnealing.checked = locked ? state.withAnnealing1B : state.withAnnealing;
+    controls.areaOnly.disabled = locked;
+    controls.areaWithMesh.disabled = locked;
+    controls.withAnnealing.disabled = !locked && !state.areaWithMesh;
+    const status = document.getElementById('buildStageStatus');
+    if (locked) {
+      status.textContent = state.withAnnealing1B
+        ? '1B 固定包含 AREA + MESH；目前也包含退火分析。'
+        : '1B 固定包含 AREA + MESH；目前不含退火分析。';
+    } else if (state.areaOnly) {
+      status.textContent = '目前包含 AREA + ELEMENT 屬性。';
+    } else if (state.withAnnealing) {
+      status.textContent = '目前包含 AREA + MESH + 退火分析。';
+    } else if (state.areaWithMesh) {
+      status.textContent = '目前包含 AREA + MESH。';
+    } else {
+      status.textContent = '尚未選擇輸出內容；請先選 AREA_ONLY 或 AREA_WITH_MESH。';
+    }
+  }
+  function getParamValidationMessage(key, num) {
+    const values = { ...state, [key]: num };
+    if (key !== 'isPara' && !Number.isFinite(num)) return '請輸入有效數值。';
+    if ((key === 'tMax' || key === 'tAnn') && (num < 0 || num > 500)) {
+      return '溫度需介於 0 到 500 °C。';
+    }
+    if (values.rCu <= 0) return 'R_CU 必須大於 0。';
+    if (values.rTot <= values.rCu) return 'R_TOT 必須大於 R_CU。';
+    if (values.hCu <= 0) return 'H_CU 必須大於 0。';
+    if (values.hSi <= 0) return 'H_SI 必須大於 0。';
+    if (values.hCu > values.hSi) return 'H_CU 不可大於 H_SI。';
+    // H_CU is entered in μm and DISH in nm; compare resulting heights in μm.
+    const edgeHeightUm = values.hCu + values.dish / 1000;
+    if (edgeHeightUm <= 0) return '銅墊邊緣高度必須大於 0。';
+    if (values.isPara && values.hCu - 2 * values.dish / 1000 <= 0) {
+      return '拋物面中心高度必須高於銅墊底部。';
+    }
+    if (values.tMax <= values.tAnn) return '最高溫度必須大於最低溫度。';
+    return '';
+  }
+  function syncParam(key, val) {
+    const numberInput = document.getElementById(key + 'Num');
+    const rangeInput = document.getElementById(key + 'Range');
+    const trimmed = val.trim();
+    if (!trimmed || /^[-+]?\.?$/.test(trimmed) || trimmed.endsWith('.')) {
+      if (numberInput) {
+        numberInput.dataset.paramInvalid = 'true';
+        numberInput.setCustomValidity('');
+      }
+      updateAll();
+      return;
+    }
+    const num = Number(trimmed);
+    const validationMessage = getParamValidationMessage(key, num);
+    if (validationMessage) {
+      if (numberInput) {
+        numberInput.dataset.paramInvalid = 'true';
+        numberInput.setCustomValidity(validationMessage);
+        numberInput.reportValidity();
+      }
+      updateAll();
+      return;
+    }
+    if (numberInput) {
+      numberInput.dataset.paramInvalid = 'false';
+      numberInput.setCustomValidity('');
+    }
+    state[key] = num;
+    if (rangeInput) rangeInput.value = num;
+    updateAll();
+  }
+  function finalizeParam(key) {
+    const numberInput = document.getElementById(key + 'Num');
+    if (!numberInput) return;
+    const trimmed = numberInput.value.trim();
+    const isIncomplete = !trimmed || /^[-+]?\.?$/.test(trimmed) || trimmed.endsWith('.');
+    const num = Number(trimmed);
+    const validationMessage = isIncomplete ? '請輸入完整數值。' : getParamValidationMessage(key, num);
+    if (validationMessage) {
+      numberInput.dataset.paramInvalid = 'true';
+      numberInput.setCustomValidity(validationMessage);
+      numberInput.reportValidity();
+      updateAll();
+      return;
+    }
+    numberInput.dataset.paramInvalid = 'false';
+    numberInput.setCustomValidity('');
+    syncParam(key, trimmed);
+    numberInput.value = state[key];
+  }
+  // 繪製帶有上下端線的雙向箭頭標註 (對齊附圖樣式)
+  function drawDimV(x, y1, y2, labelText, align = 'left') {
+    const topY = Math.min(y1, y2);
+    const botY = Math.max(y1, y2);
+    const midY = (topY + botY) / 2;
+    const tickHalf = 6;
+    const textOffset = align === 'left' ? -10 : 10;
+    const anchor = align === 'left' ? 'end' : 'start';
+    return `
+      <g stroke="#1e293b" stroke-width="1.3" fill="none">
+        <!-- 上下端線 -->
+        <line x1="${x - tickHalf}" y1="${topY}" x2="${x + tickHalf}" y2="${topY}" />
+        <line x1="${x - tickHalf}" y1="${botY}" x2="${x + tickHalf}" y2="${botY}" />
+        <!-- 雙向箭頭主線 -->
+        <line x1="${x}" y1="${topY + 2}" x2="${x}" y2="${botY - 2}" marker-start="url(#arrowStart)" marker-end="url(#arrowEnd)" />
+      </g>
+      <text x="${x + textOffset}" y="${midY + 4}" font-size="13" font-weight="600" fill="#0f172a" text-anchor="${anchor}" font-family="Times New Roman, serif">
+        ${labelText}
+      </text>
+    `;
+  }
+  function drawDimH(x1, x2, y, labelText, pos = 'bottom') {
+    const leftX = Math.min(x1, x2);
+    const rightX = Math.max(x1, x2);
+    const midX = (leftX + rightX) / 2;
+    const tickHalf = 6;
+    const textY = pos === 'bottom' ? y + 17 : y - 8;
+    return `
+      <g stroke="#1e293b" stroke-width="1.3" fill="none">
+        <line x1="${leftX}" y1="${y - tickHalf}" x2="${leftX}" y2="${y + tickHalf}" />
+        <line x1="${rightX}" y1="${y - tickHalf}" x2="${rightX}" y2="${y + tickHalf}" />
+        <line x1="${leftX + 2}" y1="${y}" x2="${rightX - 2}" y2="${y}" marker-start="url(#arrowStart)" marker-end="url(#arrowEnd)" />
+      </g>
+      <text x="${midX}" y="${textY}" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle" font-family="Times New Roman, serif">
+        ${labelText}
+      </text>
+    `;
+  }
+  function renderSVG() {
+    const svg = document.getElementById('crossSectionSvg');
+    svg.style.transform = state.mode === '1B' ? 'scale(1.35)' : 'scale(1.75)';
+    const cSi   = '#5b84b1'; // 藍色 Si
+    const cSio2 = '#a8d5e5'; // 淡藍色 SiO2
+    const cCu   = '#e68a3e'; // 橘色 Cu
+    const stroke = '#2c3e50';
+    // 視覺比例映射
+    const x0 = 135;                  // 中心軸 X=0
+    const wCu = 115;                 // 固定示意比例，不隨輸入半徑縮放
+    const wTotal = 290;              // 固定示意比例，不隨輸入外半徑縮放
+    const wSio2 = wTotal - wCu;
+    const hCuPx = 42;
+    const dishPx = 10;
+    const hSiPx = state.mode === '1A' ? 85 : 55;
+    let content = `
+      <defs>
+        <marker id="arrowEnd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1e293b" />
+        </marker>
+        <marker id="arrowStart" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 10 1.5 L 1 5 L 10 8.5 z" fill="#1e293b" />
+        </marker>
+      </defs>
+    `;
+    if (state.mode === '1A') {
+      const yBond = 140;                         // SiO2 頂面 Y
+      const yCuTop = yBond + dishPx;             // Cu 頂面 Y
+      const yInterface = yCuTop + hCuPx;         // Cu/Si 交界面 Y
+      const yBot = yInterface + hSiPx;           // Si 底部 Y
+      // 1. 底部 Si 基板 (藍色長方形)
+      content += `<rect x="${x0}" y="${yInterface}" width="${wTotal}" height="${hSiPx}" fill="${cSi}" stroke="${stroke}" stroke-width="1.5" />`;
+      // 2. 橘色 Cu 銅墊 (長方形)
+      if (state.isPara) {        const centerY = yBond + 2 * dishPx;        const controlY = centerY;        content += '<path d="M ' + x0 + ' ' + centerY + ' Q ' + (x0 + wCu / 2) + ' ' + controlY + ' ' + (x0 + wCu) + ' ' + yBond + ' L ' + (x0 + wCu) + ' ' + yInterface + ' L ' + x0 + ' ' + yInterface + ' Z" fill="' + cCu + '" stroke="' + stroke + '" stroke-width="1.5" />';      } else {        content += '<rect x="' + x0 + '" y="' + yCuTop + '" width="' + wCu + '" height="' + hCuPx + '" fill="' + cCu + '" stroke="' + stroke + '" stroke-width="1.5" />';      }
+      // 3. 淡藍色 SiO2 (分為上層凹陷階梯區 + 下層與 Cu 等高區，對應 Area 2 & Area 3)
+      if (dishPx > 0) {
+        content += `<rect x="${x0 + wCu}" y="${yBond}" width="${wSio2}" height="${dishPx}" fill="${cSio2}" stroke="${stroke}" stroke-width="1.5" />`;
+      }
+      content += `<rect x="${x0 + wCu}" y="${yCuTop}" width="${wSio2}" height="${hCuPx}" fill="${cSio2}" stroke="${stroke}" stroke-width="1.5" />`;
+      // 中心軸點劃線 (X = 0)
+      content += `<line x1="${x0}" y1="${yBond - 25}" x2="${x0}" y2="${yBot + 25}" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="6,3,2,3" />`;
+      content += `<text x="${x0}" y="${yBond - 30}" font-size="12" font-weight="700" fill="#dc2626" text-anchor="middle">軸對稱中心 (X = 0)</text>`;
+      // 區域文字標示
+      content += `<text x="${x0 + wCu/2}" y="${yCuTop + hCuPx/2 + 4}" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">Cu</text>`;
+      content += `<text x="${x0 + wCu + wSio2/2}" y="${yCuTop + hCuPx/2 + 4}" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">SiO₂</text>`;
+      content += `<text x="${x0 + wTotal/2}" y="${yInterface + hSiPx/2 + 5}" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">Si 基板</text>`;
+      // 垂直長度標示 (使用附圖雙向箭頭樣式)
+      content += drawDimV(x0 - 24, yCuTop, yInterface, `h = ${state.hCu.toFixed(1)} μm`, 'left');
+      content += drawDimV(x0 - 24, yInterface, yBot, `H_Si = ${state.hSi.toFixed(1)} μm`, 'left');
+      if (dishPx > 0) {
+        // 凹陷深度 d 的外側短箭頭與實線延伸線
+        content += `<line x1="${x0 + wCu}" y1="${yBond}" x2="${x0 + wTotal + 10}" y2="${yBond}" stroke="#64748b" />`;
+        content += `<line x1="${x0 + wCu}" y1="${yCuTop}" x2="${x0 + wTotal + 10}" y2="${yCuTop}" stroke="#64748b" />`;
+        content += `<line x1="${x0 + wTotal + 6}" y1="${yBond - 10}" x2="${x0 + wTotal + 6}" y2="${yBond}" stroke="#1e293b" stroke-width="1.3" marker-end="url(#arrowEnd)" />`;
+        content += `<line x1="${x0 + wTotal + 6}" y1="${yCuTop}" x2="${x0 + wTotal + 6}" y2="${yCuTop + 10}" stroke="#1e293b" stroke-width="1.3" marker-start="url(#arrowStart)" />`;
+        content += `<text x="${x0 + wTotal + 15}" y="${yCuTop - 3}" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start" font-family="Times New Roman, serif">d = ${state.dish.toFixed(1)} nm</text>`;
+      }
+      if (state.isPara && dishPx > 0) {
+        const centerY = yBond + 2 * dishPx;
+        const centerArrowX = x0 + 10;
+        content += `<line x1="${x0}" y1="${yBond}" x2="${x0 + wCu}" y2="${yBond}" stroke="#64748b" stroke-dasharray="3" />`;
+        content += `<line x1="${x0}" y1="${centerY}" x2="${x0 + wCu/2}" y2="${centerY}" stroke="#64748b" stroke-dasharray="3"/>`;
+        content += `<line x1="${centerArrowX}" y1="${yBond - 10}" x2="${centerArrowX}" y2="${yBond}" stroke="#1e293b" stroke-width="1.3" marker-end="url(#arrowEnd)" />`;
+        content += `<line x1="${centerArrowX}" y1="${centerY}" x2="${centerArrowX}" y2="${centerY + 10}" stroke="#1e293b" stroke-width="1.3" marker-start="url(#arrowStart)" />`;
+        content += `<text x="${centerArrowX + 7}" y="${centerY - 7}" font-size="10" font-weight="700" fill="#0f172a" text-anchor="start">${(state.dish * 2).toFixed(1)} nm</text>`;
+      }
+      // 水平寬度標示
+      content += drawDimH(x0, x0 + wCu, yBot + 22, `R_Cu = ${state.rCu.toFixed(1)} μm`, 'bottom');
+      content += drawDimH(x0, x0 + wTotal, yBot + 52, `R_tot = ${state.rTot.toFixed(3)} μm`, 'bottom');
+    } else {
+      // Model 1B: 上下鏡射對稱，SiO2 貼合於 yBond
+      const yBond = 225;
+      const yBotCuTop = yBond + dishPx;
+      const yBotIf    = yBotCuTop + hCuPx;
+      const yBotBase  = yBotIf + hSiPx;
+      const yTopCuBot = yBond - dishPx;
+      const yTopIf    = yTopCuBot - hCuPx;
+      const yTopBase  = yTopIf - hSiPx;
+      // 下半部晶圓
+      content += `<rect x="${x0}" y="${yBotIf}" width="${wTotal}" height="${hSiPx}" fill="${cSi}" stroke="${stroke}" stroke-width="1.5" />`;
+      if (state.isPara) {        const centerY = yBond + 2 * dishPx;        const controlY = centerY;        content += '<path d="M ' + x0 + ' ' + centerY + ' Q ' + (x0 + wCu / 2) + ' ' + controlY + ' ' + (x0 + wCu) + ' ' + yBond + ' L ' + (x0 + wCu) + ' ' + yBotIf + ' L ' + x0 + ' ' + yBotIf + ' Z" fill="' + cCu + '" stroke="' + stroke + '" stroke-width="1.5" />';      } else {        content += '<rect x="' + x0 + '" y="' + yBotCuTop + '" width="' + wCu + '" height="' + hCuPx + '" fill="' + cCu + '" stroke="' + stroke + '" stroke-width="1.5" />';      }
+      if (dishPx > 0) {
+        content += `<rect x="${x0 + wCu}" y="${yBond}" width="${wSio2}" height="${dishPx}" fill="${cSio2}" stroke="${stroke}" stroke-width="1.5" />`;
+      }
+      content += `<rect x="${x0 + wCu}" y="${yBotCuTop}" width="${wSio2}" height="${hCuPx}" fill="${cSio2}" stroke="${stroke}" stroke-width="1.5" />`;
+      // 上半部鏡射晶圓
+      content += `<rect x="${x0}" y="${yTopBase}" width="${wTotal}" height="${hSiPx}" fill="${cSi}" stroke="${stroke}" stroke-width="1.5" />`;
+      if (state.isPara) {        const centerY = yBond - 2 * dishPx;        const controlY = centerY;        content += '<path d="M ' + x0 + ' ' + yTopIf + ' L ' + (x0 + wCu) + ' ' + yTopIf + ' L ' + (x0 + wCu) + ' ' + yBond + ' Q ' + (x0 + wCu / 2) + ' ' + controlY + ' ' + x0 + ' ' + centerY + ' Z" fill="' + cCu + '" stroke="' + stroke + '" stroke-width="1.5" />';      } else {        content += '<rect x="' + x0 + '" y="' + yTopIf + '" width="' + wCu + '" height="' + hCuPx + '" fill="' + cCu + '" stroke="' + stroke + '" stroke-width="1.5" />';      }      if (dishPx > 0) {        content += `<rect x="${x0 + wCu}" y="${yTopCuBot}" width="${wSio2}" height="${dishPx}" fill="${cSio2}" stroke="${stroke}" stroke-width="1.5" />`;      }      content += `<rect x="${x0 + wCu}" y="${yTopIf}" width="${wSio2}" height="${hCuPx}" fill="${cSio2}" stroke="${stroke}" stroke-width="1.5" />`;
+      // SiO2-SiO2 貼合面強調線
+      content += `<line x1="${x0 + wCu}" y1="${yBond}" x2="${x0 + wTotal}" y2="${yBond}" stroke="#0284c7" stroke-width="2.5" />`;
+      content += `<text x="${x0 + wCu + wSio2/2}" y="${yBond + 40}" font-size="11" font-weight="700" fill="#0f172a" text-anchor="middle">SiO₂</text>`;
+      content += `<text x="${x0 + wCu + wSio2/2}" y="${yBond - 30}" font-size="11" font-weight="700" fill="#0f172a" text-anchor="middle">SiO₂</text>`;
+      
+      // 中心軸點劃線
+      content += `<line x1="${x0}" y1="${yTopBase - 18}" x2="${x0}" y2="${yBotBase + 18}" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="6,3,2,3" />`;
+      content += `<text x="${x0}" y="${yTopBase - 22}" font-size="12" font-weight="700" fill="#dc2626" text-anchor="middle">軸對稱中心 (X = 0)</text>`;
+      // 區域文字
+      content += `<text x="${x0 + wCu/2}" y="${yTopIf + hCuPx/2 + 4}" font-size="12" font-weight="700" fill="#fff" text-anchor="middle">Cu (上)</text>`;
+      content += `<text x="${x0 + wCu/2}" y="${yBotCuTop + hCuPx/2 + 4}" font-size="12" font-weight="700" fill="#fff" text-anchor="middle">Cu (下)</text>`;      content += `<text x="${x0 + wTotal/2}" y="${yTopBase + hSiPx/2 + 4}" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">Si 基板 (上)</text>`;
+      content += `<text x="${x0 + wTotal/2}" y="${yBotIf + hSiPx/2 + 4}" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">Si 基板 (下)</text>`;
+      // 僅標示下半部晶圓尺寸；2d 為兩側貼合面的總間隙
+      content += drawDimV(x0 - 24, yBotCuTop, yBotIf, `h = ${state.hCu.toFixed(1)} μm`, 'left');
+      content += drawDimV(x0 - 24, yBotIf, yBotBase, `${state.hSi.toFixed(1)} μm`, 'left');
+      if (dishPx > 0) {
+        content += `<line x1="${x0 + wCu}" y1="${yBotCuTop}" x2="${x0 + wTotal + 10}" y2="${yBotCuTop}" stroke="#1e293b" />`;
+        content += `<line x1="${x0 + wTotal}" y1="${yBond}" x2="${x0 + wTotal + 10}" y2="${yBond}" stroke="#1e293b" />`;
+        content += `<line x1="${x0 + wTotal + 6}" y1="${yBond - 10}" x2="${x0 + wTotal + 6}" y2="${yBond}" stroke="#1e293b" stroke-width="1.3" marker-end="url(#arrowEnd)" />`;
+        content += `<line x1="${x0 + wTotal + 6}" y1="${yBotCuTop}" x2="${x0 + wTotal + 6}" y2="${yBotCuTop + 10}" stroke="#1e293b" stroke-width="1.3" marker-start="url(#arrowStart)" />`;
+        content += `<text x="${x0 + wTotal + 15}" y="${yBotCuTop - 3}" font-size="13" font-weight="600" fill="#0f172a" text-anchor="start" font-family="Times New Roman, serif">d = ${state.dish.toFixed(1)} nm</text>`;
+      }
+      if (state.isPara && dishPx > 0) {
+        const centerY = yBond + 2 * dishPx;
+        const centerArrowX = x0 + 10;
+        content += `<line x1="${x0}" y1="${yBond}" x2="${x0 + wCu}" y2="${yBond}" stroke="#64748b" stroke-dasharray="3" />`;
+        content += `<line x1="${x0}" y1="${centerY}" x2="${x0 + wCu/2}" y2="${centerY}" stroke="#64748b" stroke-dasharray="3"/>`;
+        content += `<line x1="${centerArrowX}" y1="${yBond - 10}" x2="${centerArrowX}" y2="${yBond}" stroke="#1e293b" stroke-width="1.3" marker-end="url(#arrowEnd)" />`;
+        content += `<line x1="${centerArrowX}" y1="${centerY}" x2="${centerArrowX}" y2="${centerY + 10}" stroke="#1e293b" stroke-width="1.3" marker-start="url(#arrowStart)" />`;
+        content += `<text x="${centerArrowX + 7}" y="${centerY - 7}" font-size="10" font-weight="700" fill="#0f172a" text-anchor="start">${(state.dish * 2).toFixed(1)} nm</text>`;
+      }
+      // 水平寬度標示
+      content += drawDimH(x0, x0 + wCu, yBotBase + 18, `R_Cu = ${state.rCu.toFixed(1)} μm`, 'bottom');
+      content += drawDimH(x0, x0 + wTotal, yBotBase + 44, `R_tot = ${state.rTot.toFixed(3)} μm`, 'bottom');
+    }
+    svg.innerHTML = content;
+  }
+  function shortJobName(fullName) {
+    if (fullName.length <= 32) return fullName;
+    let hash = 2166136261;
+    for (let index = 0; index < fullName.length; index++) {
+      hash ^= fullName.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    const hashToken = (hash >>> 0).toString(16).toUpperCase().padStart(8, '0');
+    return fullName.slice(0, 23) + '_' + hashToken;
+  }
+  function getOutputNames() {
+    let buildStage;
+    if (state.mode === '1B') {
+      buildStage = state.withAnnealing1B ? 'ANNEALING' : 'MESH';
+    } else if (state.areaOnly) {
+      buildStage = 'AREA';
+    } else if (state.withAnnealing) {
+      buildStage = 'ANNEALING';
+    } else if (state.areaWithMesh) {
+      buildStage = 'MESH';
+    } else {
+      buildStage = 'NONE';
+    }
+
+    const nameParts = [state.mode, buildStage];
+    if (state.isPara) nameParts.push('PARA');
+    const parameterValues = [
+      ['RC', state.rCu, 2.0],
+      ['RT', state.rTot, 5.642],
+      ['H', state.hCu, 2.0],
+      ['SI', state.hSi, 10.0],
+      ['D', state.dish, 9.0],
+      ['TM', state.tMax, 400],
+      ['TA', state.tAnn, 22]
+    ];
+    parameterValues.forEach(([label, value, defaultValue]) => {
+      if (value !== defaultValue) {
+        nameParts.push(label + String(value).replace(/-/g, 'm'));
+      }
+    });
+    const fileStem = nameParts.join('_');
+    return { fileStem, jobName: shortJobName(fileStem) };
+  }
+  function generateAPDL() {
+    const jobName = getOutputNames().jobName;
+    const rCuStr = `${state.rCu}e-6`;
+    const rTotStr = `${state.rTot}e-6`;
+    const hCuStr = `${state.hCu}e-6`;
+    const hSiStr = `${state.hSi}e-6`;
+    const dishStr = `${state.dish}e-9`;
+    // Build selections are web-side only; analysis is enabled only after AREA_WITH_MESH.
+    const IS_1B = state.mode === '1B';
+    const IS_PARA = state.isPara ? 1 : 0;
+    const AREA_ONLY = !IS_1B && state.areaOnly;
+    const AREA_WITH_MESH = IS_1B || state.areaWithMesh;
+    const WITH_ANNEALING_ANAL = IS_1B ? state.withAnnealing1B : state.withAnnealing;
+    const INCLUDE_AREA = IS_1B || AREA_ONLY || AREA_WITH_MESH;
+    const INCLUDE_MESH = IS_1B || AREA_WITH_MESH;
+    const enabledStages = new Set([
+      INCLUDE_AREA && 'AREA',
+      INCLUDE_MESH && 'DEFAULT_MESH',
+      WITH_ANNEALING_ANAL && 'ANNEALING_ANAL'
+    ].filter(Boolean));
+    const stageRequires = {
+      DEFAULT_MESH: ['AREA'],
+      ANNEALING_ANAL: ['DEFAULT_MESH']
+    };
+    const missingStage = Object.entries(stageRequires)
+      .find(([stage, requires]) => enabledStages.has(stage) && requires.some(required => !enabledStages.has(required)));
+    if (missingStage) {
+      throw new Error(`${missingStage[0]} requires ${missingStage[1].join(', ')}`);
+    }
+    const paraGeometry1A = IS_PARA ? [
+      '! =====================================================================',
+      '! === Parabolic Cu rebuild after base geometry ===',
+      '! =====================================================================',
+      'ADELE, 1',
+      'LDELE, 3',
+      'KMODIF, 4, 0, H_CU - 2*DISH, 0',
+      'K, 11, R_CU/2, H_CU - 0.75*DISH, 0',
+      'BSPLIN, 4, 11, 5',
+      'NUMSTR, LINE, 14',
+      'LSTR, 5,2',
+      'NUMSTR, AREA, 1',
+      'FLST,2,4,4  ',
+      'FITEM,2,1   ',
+      'FITEM,2,3   ',
+      'FITEM,2,14  ',
+      'FITEM,2,4   ',
+      'AL,P51X '
+      
+    ].join('\n') + '\n' : '';
+    const paraGeometry1B = IS_PARA ? [
+      '! =====================================================================',
+      '! === Parabolic Cu rebuild after base geometry ===',
+      '! =====================================================================',
+      'ADELE, 1',
+      'LDELE, 3',
+      'KMODIF, 4, 0, H_CU - 2*DISH, 0',
+      'K, 11, R_CU/2, H_CU - 0.75*DISH, 0',
+      'BSPLIN, 4, 11, 5',
+      'NUMSTR, LINE, 14',
+      'LSTR, 5,2',
+      'NUMSTR, AREA, 1',
+      'FLST,2,4,4  ',
+      'FITEM,2,1   ',
+      'FITEM,2,3   ',
+      'FITEM,2,14  ',
+      'FITEM,2,4   ',
+      'AL,P51X '
+    ].join('\n') + '\n' : '';
+      const analysisStage1B = `
+! =====================================================================
+! === Load Step 1: Heating to Peak Temperature ===
+! =====================================================================
+/SOL
+ANTYPE, 0
+NLGEOM, 1
+NSUBST, 10, 20, 5
+AUTOTS, 1
+DK, 10, , 0, , 0, UY, , , , , ,
+BFA, ALL, TEMP, T_MAX - T_ANNEAL
+SAVE
+SOLVE
+FINISH
+! =========================================================================
+! === Load Step 2: Restart & Cooling to Annealing Temperature ===
+! =========================================================================
+/SOL
+ANTYPE, , REST
+BFA, ALL, TEMP, T_ANNEAL
+SAVE
+SOLVE
+FINISH
+! =========================================================================
+! === Post-Processing ===
+! =========================================================================
+/POST1
+SET,LAST
+/EFACET,1
+PLNSOL, U,Y, 0,1.0
+/ZOOM,1,RECT,0.149064,0.020758,0.303057,-0.039786
+`;
+    let apdl = '';
+    if (!IS_1B) {
+      const areaGeometryStage1A = `FINISH
+/CLEAR, NOSTART
+/FILNAME, ${jobName}, 0
+! =====================================================================
+! === Parameter Definitions ===
+! =====================================================================
+R_CU     = ${rCuStr}       ! Cu radius (m)
+R_TOT    = ${rTotStr}       ! Outer radius (m)
+H_CU     = ${hCuStr}       ! Cu and SiO2 thickness (m)
+H_SI     = ${hSiStr}       ! Si substrate thickness (m)
+DISH     = ${dishStr}       ! Single-sided dishing depth (m)
+T_MAX    = ${state.tMax}          ! Peak heating temperature (C)
+T_ANNEAL = ${state.tAnn}           ! Minimum annealing temperature (C)
+! =====================================================================
+! === Geometry Creation  ===
+! =====================================================================
+/PREP7  
+RECTNG, 0, R_CU, 0, H_CU,
+FLST,3,1,3,ORDE,1   
+FITEM,3,3   
+KGEN,2,P51X, , , ,DISH, , ,0
+LSTR,       3,       5  
+FLST,3,1,3,ORDE,1   
+FITEM,3,5   
+KGEN,2,P51X, , ,R_TOT-R_CU, , , ,0   
+LSTR,       5,       6  
+FLST,3,1,3,ORDE,1   
+FITEM,3,3   
+KGEN,2,P51X, , ,R_TOT-R_CU, , , ,0   
+LSTR,       6,       7  
+LSTR,       7,       3  
+FLST,3,1,3,ORDE,1   
+FITEM,3,2   
+KGEN,2,P51X, , ,R_TOT-R_CU, , , ,0   
+FLST,3,1,3,ORDE,1   
+FITEM,3,2   
+KGEN,2,P51X, , ,R_TOT-R_CU,-H_SI, , ,0 
+FLST,3,1,3,ORDE,1   
+FITEM,3,1   
+KGEN,2,P51X, , , ,-H_SI, , ,0 
+LSTR,       1,      10  
+LSTR,      10,       9  
+LSTR,       9,       8  
+LSTR,       8,       2  
+LSTR,       7,       8  
+FINISH  
+/FILNAME,${jobName},0   
+/PREP7  
+FLST,2,4,4  
+FITEM,2,6   
+FITEM,2,8   
+FITEM,2,5   
+FITEM,2,7   
+AL,P51X 
+FLST,2,4,4  
+FITEM,2,2   
+FITEM,2,12  
+FITEM,2,13  
+FITEM,2,8   
+AL,P51X 
+FLST,2,5,4  
+FITEM,2,1   
+FITEM,2,12  
+FITEM,2,9   
+FITEM,2,10  
+FITEM,2,11  
+AL,P51X
+${paraGeometry1A}`;
+      const materialElementAttributeStage1A = `
+! =====================================================================
+! === Material Properties ===
+! =====================================================================
+MPTEMP,,,,,,,,  
+MPTEMP,1,0  
+MPDATA,EX,1,,120e9  
+MPDATA,PRXY,1,,0.34 
+MPTEMP,,,,,,,,  
+MPTEMP,1,0  
+UIMP,1,REFT,,,  
+MPDATA,ALPX,1,,17e-6
+TB,BISO,1,1,2,  
+TBTEMP,0
+TBDATA,,220e6,1.2e9,,,, 
+MPTEMP,,,,,,,,  
+MPTEMP,1,0  
+MPDATA,EX,2,,72e9   
+MPDATA,PRXY,2,,0.17 
+MPTEMP,,,,,,,,  
+MPTEMP,1,0  
+UIMP,2,REFT,,,  
+MPDATA,ALPX,2,,0.52e-6  
+MPTEMP,,,,,,,,  
+MPTEMP,1,0  
+MPDATA,EX,3,,150e9  
+MPDATA,PRXY,3,,0.22 
+MPTEMP,,,,,,,,  
+MPTEMP,1,0  
+UIMP,3,REFT,,,  
+MPDATA,ALPX,3,,2.7e-6   
+SAVE
+! =====================================================================
+! === Element & Attributes ===
+! =====================================================================
+ET,1,PLANE183   
+KEYOPT,1,1,0
+KEYOPT,1,3,1
+KEYOPT,1,6,0
+CM,_Y,AREA  
+ASEL, , , ,       1 
+CM,_Y1,AREA 
+CMSEL,S,_Y  
+CMSEL,S,_Y1 
+AATT,       1, ,   1,       0,  
+CMSEL,S,_Y  
+CMDELE,_Y   
+CMDELE,_Y1  
+FLST,5,2,5,ORDE,2   
+FITEM,5,2   
+FITEM,5,-3  
+CM,_Y,AREA  
+ASEL, , , ,P51X 
+CM,_Y1,AREA 
+CMSEL,S,_Y  
+CMSEL,S,_Y1 
+AATT,       2, ,   1,       0,  
+CMSEL,S,_Y  
+CMDELE,_Y   
+CMDELE,_Y1  
+CM,_Y,AREA  
+ASEL, , , ,       4 
+CM,_Y1,AREA 
+CMSEL,S,_Y  
+CMSEL,S,_Y1 
+AATT,       3, ,   1,       0,  
+CMSEL,S,_Y  
+CMDELE,_Y   
+CMDELE,_Y1  
+SAVE`;
+      const meshStage1A = `
+! =====================================================================
+! === Meshing ===
+! =====================================================================
+LESIZE, 4, , , 20, , , , , 0 
+LESIZE, 1, , , 30, , , , , 0 
+MSHAPE, 0, 2D 
+MSHKEY, 1
+AMESH, 1
+
+LESIZE, 12, , , 20, , , , , 0 
+LESIZE, 7, , , 1, , , , , 0  
+LESIZE, 9, , , 40, , , , , 0 
+AMESH, 3
+AMESH, 2
+
+LCCAT, 1, 12
+AMESH, 4
+
+*SET, _Z1, LSINQR(0, 13)   
+*IF, _Z1, NE, 0, THEN   
+  LSEL, R, LCCA 
+  LDELE, ALL   
+*ENDIF  
+ALLSEL, ALL
+/PNUM, MAT, 1 
+SAVE
+/NUMBER,1   
+/PNUM,MAT,1 
+EPLOT   
+FINISH`;
+      const analysisStage1A = `
+! =====================================================================
+! === Load Step 1: Heating ===
+! =====================================================================
+/SOL
+ANTYPE,0
+NLGEOM,1
+NSUBST,10,20,5  
+AUTOTS,1
+FLST,2,1,3,ORDE,1   
+FITEM,2,10  
+DK,P51X, ,0, ,0,UY, , , , , ,   
+FLST,2,4,5,ORDE,2   
+FITEM,2,1   
+FITEM,2,-4  
+BFA,P51X,TEMP,T_MAX-T_ANNEAL
+SAVE
+SOLVE   
+FINISH  
+! === Load Step 2: Cooling ===
+/SOL
+ANTYPE,,REST
+FLST,2,4,5,ORDE,2   
+FITEM,2,1   
+FITEM,2,-4  
+BFA,P51X,TEMP,T_ANNEAL
+SAVE
+SOLVE   
+FINISH  
+! === Post-Processing ===
+/POST1  
+SET,LAST
+/EFACET,1   
+PLNSOL, U,Y, 0,1.0
+/ZOOM,1,RECT,-0.041263,0.771499,0.244228,0.705766`;
+      apdl = areaGeometryStage1A + materialElementAttributeStage1A
+        + (INCLUDE_MESH ? meshStage1A : '')
+        + (WITH_ANNEALING_ANAL ? analysisStage1A : '');
+    } else {
+      apdl = `FINISH
+/CLEAR, NOSTART
+/FILNAME, ${jobName}, 0
+! =====================================================================
+! === Parameter Definitions ===
+! =====================================================================
+R_CU     = ${rCuStr}       ! Cu radius (m)
+R_TOT    = ${rTotStr}       ! Outer radius (m)
+H_CU     = ${hCuStr}       ! Cu and SiO2 thickness (m)
+H_SI     = ${hSiStr}       ! Si substrate thickness (m)
+DISH     = ${dishStr}       ! Single-sided dishing depth (m)
+T_MAX    = ${state.tMax}          ! Peak heating temperature (C)
+T_ANNEAL = ${state.tAnn}           ! Minimum annealing temperature (C)
+! =====================================================================
+! === Bottom Wafer Geometry Creation ===
+! =====================================================================
+/PREP7
+RECTNG, 0, R_CU, 0, H_CU,
+FLST, 3, 1, 3, ORDE, 1
+FITEM, 3, 3
+KGEN, 2, P51X, , , , DISH, , , 0
+LSTR, 3, 5
+FLST, 3, 1, 3, ORDE, 1
+FITEM, 3, 5
+KGEN, 2, P51X, , , R_TOT-R_CU, , , , 0
+LSTR, 5, 6
+FLST, 3, 1, 3, ORDE, 1
+FITEM, 3, 3
+KGEN, 2, P51X, , , R_TOT-R_CU, , , , 0
+LSTR, 6, 7
+LSTR, 7, 3
+FLST, 3, 1, 3, ORDE, 1
+FITEM, 3, 2
+KGEN, 2, P51X, , , R_TOT-R_CU, , , , 0
+FLST, 3, 1, 3, ORDE, 1
+FITEM, 3, 2
+KGEN, 2, P51X, , , R_TOT-R_CU, -H_SI, , , 0
+FLST, 3, 1, 3, ORDE, 1
+FITEM, 3, 1
+KGEN, 2, P51X, , , , -H_SI, , , 0
+LSTR, 1, 10
+LSTR, 10, 9
+LSTR, 9, 8
+LSTR, 8, 2
+LSTR, 7, 8
+FLST, 2, 4, 4
+FITEM, 2, 6
+FITEM, 2, 8
+FITEM, 2, 5
+FITEM, 2, 7
+AL, P51X
+FLST, 2, 4, 4
+FITEM, 2, 2
+FITEM, 2, 12
+FITEM, 2, 13
+FITEM, 2, 8
+AL, P51X
+FLST, 2, 5, 4
+FITEM, 2, 1
+FITEM, 2, 12
+FITEM, 2, 9
+FITEM, 2, 10
+FITEM, 2, 11
+AL, P51X
+${paraGeometry1B}
+! =====================================================================
+! === Material Properties (Cu / SiO2 / Si) ===
+! =====================================================================
+MPTEMP, , , , , , , ,
+MPTEMP, 1, 0
+MPDATA, EX, 1, , 120e9
+MPDATA, PRXY, 1, , 0.34
+MPTEMP, , , , , , , ,
+MPTEMP, 1, 0
+UIMP, 1, REFT, , ,
+MPDATA, ALPX, 1, , 17e-6
+TB, BISO, 1, 1, 2,
+TBTEMP, 0
+TBDATA, , 220e6, 1.2e9, , , ,
+MPTEMP, , , , , , , ,
+MPTEMP, 1, 0
+MPDATA, EX, 2, , 72e9
+MPDATA, PRXY, 2, , 0.17
+MPTEMP, , , , , , , ,
+MPTEMP, 1, 0
+UIMP, 2, REFT, , ,
+MPDATA, ALPX, 2, , 0.52e-6
+MPTEMP, , , , , , , ,
+MPTEMP, 1, 0
+MPDATA, EX, 3, , 150e9
+MPDATA, PRXY, 3, , 0.22
+MPTEMP, , , , , , , ,
+MPTEMP, 1, 0
+UIMP, 3, REFT, , ,
+MPDATA, ALPX, 3, , 2.7e-6
+! =====================================================================
+! === Element Type, Attribution & Bottom Wafer Meshing ===
+! =====================================================================
+ET, 1, PLANE183
+KEYOPT, 1, 1, 0
+KEYOPT, 1, 3, 1
+KEYOPT, 1, 6, 0
+ASEL, S, AREA, , 1
+AATT, 1, , 1, 0,
+ASEL, S, AREA, , 2, 3
+AATT, 2, , 1, 0,
+ASEL, S, AREA, , 4
+AATT, 3, , 1, 0,
+ALLSEL, ALL
+LESIZE, 4, , , 20, , , , , 0
+LESIZE, 1, , , 30, , , , , 0
+LESIZE, 2, , , 20, , , , , 0
+LESIZE, 13, , , 20, , , , , 0
+MSHAPE, 0, 2D
+MSHKEY, 1
+AMESH, 1
+LESIZE, 12, , , 20, , , , , 0
+LESIZE, 7, , , 1, , , , , 0
+LESIZE, 9, , , 40, , , , , 0
+AMESH, 3
+AMESH, 2
+FLST, 2, 2, 4, ORDE, 2
+FITEM, 2, 1
+FITEM, 2, 12
+LCCAT, P51X
+AMESH, 4
+*SET, _Z1, LSINQR(0, 13)
+*IF, _z1, ne, 0, then
+LSEL, R, LCCA
+LDELE, ALL
+*ENDIF
+ALLSEL, ALL
+! =====================================================================
+! === Mirror Top Wafer & Bond SiO2-SiO2 Interface (1B Specific) ===
+! =====================================================================
+Y_BOND = H_CU + DISH
+LOCAL, 11, 0, 0, Y_BOND, 0
+CSYS, 11
+ARSYM, Y, ALL, , , , 0, 0
+CSYS, 0
+ALLSEL, ALL
+NSEL, S, LOC, Y, Y_BOND - 1e-11, Y_BOND + 1e-11
+NSEL, R, LOC, X, R_CU - 1e-11, R_TOT + 1e-11
+NUMMRG, NODE, 1e-10
+NUMMRG, KP, 1e-10
+ALLSEL, ALL
+/PNUM, MAT, 1
+/NUMBER,1   
+EPLOT   
+SAVE
+FINISH
+! =====================================================================
+${WITH_ANNEALING_ANAL ? analysisStage1B : ''}`;
+    }
+    return apdl;
+  }
+  function escapeHtml(text) {
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function splitApdlComment(line) {
+    let quote = '';
+    for (let index = 0; index < line.length; index++) {
+      const char = line[index];
+      if (quote) {
+        if (char === quote) quote = '';
+      } else if (char === "'" || char === '"') {
+        quote = char;
+      } else if (char === '!') {
+        return [line.slice(0, index), line.slice(index)];
+      }
+    }
+    return [line, ''];
+  }
+  function highlightApdlCode(code) {
+    const assignment = code.match(/^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(=)/);
+    const command = code.match(/^(\s*)(\/?\*?[A-Za-z][A-Za-z0-9_]*)/);
+    if (!assignment && !command) return escapeHtml(code);
+
+    const prefix = assignment ? assignment[1] : command[1];
+    const token = assignment ? assignment[2] : command[2];
+    let output = escapeHtml(prefix);
+    output += '<span class="' + (assignment ? 'apdl-variable' : 'apdl-command') + '">' + escapeHtml(token) + '</span>';
+    let remainder = code.slice(prefix.length + token.length);
+    const tokenizer = /('[^']*'|"[^"]*"|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?|[A-Za-z_][A-Za-z0-9_]*|[=+*/-]|.)/g;
+    let match;
+    while ((match = tokenizer.exec(remainder)) !== null) {
+      const part = match[0];
+      let className = '';
+      if (/^(['"])/.test(part)) className = 'apdl-string';
+      else if (/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?$/.test(part)) className = 'apdl-number';
+      else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) className = 'apdl-argument';
+      else if (/^[=+*/-]$/.test(part)) className = 'apdl-operator';
+      output += className ? '<span class="' + className + '">' + escapeHtml(part) + '</span>' : escapeHtml(part);
+    }
+    return output;
+  }
+  function highlightApdl(source) {
+    return source.split('\n').map(line => {
+      const parts = splitApdlComment(line);
+      const code = parts[0];
+      const comment = parts[1];
+      let output = highlightApdlCode(code);
+      if (comment) {
+        const section = comment.match(/^(!\s*[=\-]{2,}\s*)(.+?)(\s*[=\-]{2,}\s*)$/);
+        if (section) {
+          output += '<span class="apdl-comment">' + escapeHtml(section[1]) + '</span><span class="apdl-section">' + escapeHtml(section[2]) + '</span><span class="apdl-comment">' + escapeHtml(section[3]) + '</span>';
+        } else {
+          output += '<span class="apdl-comment">' + escapeHtml(comment) + '</span>';
+        }
+      }
+      return output;
+    }).join('\n');
+  }
+  function updateCodeLineNumbers() {
+    const source = document.getElementById('apdlOutput').value;
+    const gutter = document.getElementById('codeLineNumbers');
+    const preview = document.getElementById('apdlPreview');
+    const lineCount = Math.max(1, source.split('\n').length);
+    gutter.textContent = Array.from({ length: lineCount }, (_, index) => index + 1).join('\n');
+    gutter.scrollTop = preview.scrollTop;
+  }  function updateAll() {
+    document.getElementById('totalGapNote').textContent = (state.dish * 2).toFixed(1);
+    document.getElementById('centerDishNote').textContent = (state.dish * 2).toFixed(1);    document.getElementById('dtHighNote').textContent = (state.tMax - 22).toFixed(0);
+    const fileName = getOutputNames().fileStem + '.inp';
+    document.getElementById('fileNameDisplay').textContent = fileName;
+    const apdlText = generateAPDL();
+    document.getElementById('apdlOutput').value = apdlText;
+    document.getElementById('apdlHighlighted').innerHTML = highlightApdl(apdlText);
+    updateCodeLineNumbers();
+    const hasOutput = Boolean(apdlText.trim());
+    const hasInvalidInput = Array.from(document.querySelectorAll('.param-controls input'))
+      .some(input => input.dataset.paramInvalid === 'true');
+    document.getElementById('downloadBtn').disabled = !hasOutput || hasInvalidInput;
+    document.getElementById('copyBtn').disabled = !hasOutput || hasInvalidInput;
+    renderSVG();
+  }
+  async function downloadInp() {
+    if (isDownloading) return;
+
+    const fileName = document.getElementById('fileNameDisplay').textContent;
+    const content = document.getElementById('apdlOutput').value;
+    if (!content.trim()) {
+      alert('APDL 腳本內容是空的，請確認參數後再下載。');
+      return;
+    }
+
+    isDownloading = true;
+    try {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      if (window.showSaveFilePicker && window.location.protocol !== 'file:') {
+        try {
+          const fileHandle = await window.showSaveFilePicker({
+            suggestedName: fileName,
+            startIn: 'downloads',
+            types: [{
+              description: 'APDL input file',
+              accept: { 'text/plain': ['.inp'] }
+            }]
+          });
+          const writable = await fileHandle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          return;
+        } catch (error) {
+          if (error.name === 'AbortError') return;
+          alert('寫入所選檔案失敗：' + error.message);
+          return;
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } finally {
+      isDownloading = false;
+    }
+  }
+  function copyCode() {
+    const textarea = document.getElementById('apdlOutput');
+    textarea.select();
+    document.execCommand('copy');
+    const btn = document.getElementById('copyBtn');
+    btn.textContent = '已複製！';
+    setTimeout(() => { btn.textContent = '一鍵複製指令'; }, 1500);
+  }
+  const apdlPreview = document.getElementById('apdlPreview');
+  apdlPreview.addEventListener('scroll', () => {
+    document.getElementById('codeLineNumbers').scrollTop = apdlPreview.scrollTop;
+  });
+  // 初始化
+  updateStageControls();
+  updateAll();
+</script>
+</body>
+</html>
