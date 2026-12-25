@@ -684,7 +684,7 @@
       min-width: 34px; text-align: center; font-variant-numeric: tabular-nums;
       font-weight: 700; color: #1e293b; cursor: pointer; user-select: none;
     }
-    #crossSectionSvg.is-pan-mode { cursor: grab; touch-action: none; }
+    #crossSectionSvg.is-pan-mode { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
     #crossSectionSvg.is-pan-mode.is-panning { cursor: grabbing; }
     @keyframes meshLayerReveal {
       from { opacity: 0; }
@@ -3397,6 +3397,7 @@ ${includeAnneal ? analysisStage1B : ''}`;
     let panDrag = null;
     crossSectionSvgEl.addEventListener('pointerdown', (e) => {
       if (state.viewDim !== '2.5D' || !svgZoom.panEnabled || e.button !== 0) return;
+      e.preventDefault();
       const base = getBaseSvgViewBox(state.mode);
       if (svgZoom.x === null) {
         svgZoom.x = base.x;
@@ -3434,6 +3435,51 @@ ${includeAnneal ? analysisStage1B : ''}`;
     };
     crossSectionSvgEl.addEventListener('pointerup', endPanDrag);
     crossSectionSvgEl.addEventListener('pointercancel', endPanDrag);
+  }
+  const outputStackEl = document.querySelector('.output-stack');
+  if (outputStackEl) {
+    const diagramCardEl = outputStackEl.querySelector('.diagram-card');
+    let splitDrag = null;
+    const isNearSplitBoundary = (clientY) => {
+      if (!diagramCardEl) return false;
+      const r = diagramCardEl.getBoundingClientRect();
+      return clientY >= r.bottom - 4 && clientY <= r.bottom + 20;
+    };
+    outputStackEl.addEventListener('pointermove', (e) => {
+      if (splitDrag) {
+        if (e.pointerId !== splitDrag.pointerId) return;
+        const maxTop = Math.max(180, splitDrag.stackHeight - 196);
+        const nextTop = Math.min(maxTop, Math.max(180, splitDrag.startTop + (e.clientY - splitDrag.startY)));
+        outputStackEl.style.gridTemplateRows = `${Math.round(nextTop)}px minmax(0, 1fr)`;
+        return;
+      }
+      outputStackEl.style.cursor = isNearSplitBoundary(e.clientY) ? 'row-resize' : '';
+    });
+    outputStackEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !isNearSplitBoundary(e.clientY)) return;
+      e.preventDefault();
+      splitDrag = {
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startTop: diagramCardEl.getBoundingClientRect().height,
+        stackHeight: outputStackEl.getBoundingClientRect().height
+      };
+      outputStackEl.style.cursor = 'row-resize';
+      outputStackEl.setPointerCapture(e.pointerId);
+    });
+    const endSplitDrag = (e) => {
+      if (!splitDrag || (e && e.pointerId !== splitDrag.pointerId)) return;
+      if (e && outputStackEl.hasPointerCapture(e.pointerId)) {
+        outputStackEl.releasePointerCapture(e.pointerId);
+      }
+      splitDrag = null;
+      outputStackEl.style.cursor = '';
+    };
+    outputStackEl.addEventListener('pointerup', endSplitDrag);
+    outputStackEl.addEventListener('pointercancel', endSplitDrag);
+    outputStackEl.addEventListener('pointerleave', () => {
+      if (!splitDrag) outputStackEl.style.cursor = '';
+    });
   }
   function initKeycapButtons(selectors = ['.default-button', '#modelTypeBtn', '#copyBtn']) {
     selectors.forEach((selector) => {
