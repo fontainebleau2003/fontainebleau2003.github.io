@@ -553,10 +553,6 @@
       flex-direction: column;
       align-items: center;
       gap: 6px;
-      padding: 10px 8px;
-      border-radius: 8px;
-      background: rgba(255, 255, 255, 0.88);
-      border: 1px solid #cbd5e1;
       pointer-events: none;
       opacity: 0;
       transition: opacity 0.12s linear;
@@ -564,6 +560,22 @@
       font-size: 14px;
       font-weight: 700;
       color: #0f172a;
+    }
+    .uy-colorbar-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: #0f172a;
+      white-space: nowrap;
+    }
+    .uy-colorbar-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 8px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.88);
+      border: 1px solid #cbd5e1;
     }
     .uy-colorbar-bar {
       width: 24px;
@@ -1007,9 +1019,12 @@
         </div>
       </div>
       <div id="uyColorbarHud" class="uy-colorbar-hud" aria-hidden="true">
-        <span>Uy+</span>
-        <div class="uy-colorbar-bar"></div>
-        <span>0</span>
+        <span class="uy-colorbar-title">塑性形變量</span>
+        <div class="uy-colorbar-box">
+          <span>Uy+</span>
+          <div class="uy-colorbar-bar"></div>
+          <span>0</span>
+        </div>
       </div>
       <svg id="crossSectionSvg" width="100%" height="100%" viewBox="0 0 560 460" preserveAspectRatio="xMidYMid meet"></svg>
       <div class="legend" id="materialLegend">
